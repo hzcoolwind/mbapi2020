@@ -13,7 +13,6 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, __version__ as HAV
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
-from homeassistant.helpers.network import get_url
 from homeassistant.helpers.storage import STORAGE_DIR
 
 from .client import Client
@@ -175,7 +174,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # affects pages loaded after this call, so the markdown link stays as
         # the manual fallback.
         await async_setup_captcha_frontend(self.hass)
-        captcha_url = f"{get_url(self.hass, prefer_cloud=False)}/api/{DOMAIN}/captcha/{self.flow_id}"
+        # Root-relative on purpose: the captcha view is served by this very HA
+        # instance, so the link has to follow whatever address the user is
+        # actually browsing (IP, hostname, reverse proxy, cloud URL) instead of
+        # a fixed internal URL from the config.
+        captcha_url = f"/api/{DOMAIN}/captcha/{self.flow_id}"
         errors: dict[str, str] = {}
 
         if user_input is not None:
