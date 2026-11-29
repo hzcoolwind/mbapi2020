@@ -191,9 +191,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 session = async_get_clientsession(self.hass, VERIFY_SSL)
                 client = Client(self.hass, session, None, region=REGION_CHINA)
                 try:
-                    await client.oauth.request_pin(
-                        self._data[CONF_USERNAME], self._data["nonce"], captcha_token
-                    )
+                    await client.oauth.request_pin(self._data[CONF_USERNAME], self._data["nonce"], captcha_token)
                 except MBRateLimitedError as err:
                     # The token has already been counted server-side; retrying
                     # with it only extends the block, so ask the user to wait.

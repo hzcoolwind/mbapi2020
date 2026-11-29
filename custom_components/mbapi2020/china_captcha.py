@@ -58,9 +58,7 @@ def ensure_captcha_view(hass: HomeAssistant) -> None:
 
 def _captcha_html() -> str:
     """Build the captcha page with the app's real captchaId/SDK injected."""
-    return CAPTCHA_HTML.replace("__CAPTCHA_ID__", YIDUN_CAPTCHA_ID).replace(
-        "__SDK_URL__", YIDUN_SDK_URL
-    )
+    return CAPTCHA_HTML.replace("__CAPTCHA_ID__", YIDUN_CAPTCHA_ID).replace("__SDK_URL__", YIDUN_SDK_URL)
 
 
 class MbapiChinaCaptchaView(HomeAssistantView):
@@ -87,9 +85,7 @@ class MbapiChinaCaptchaView(HomeAssistantView):
         if not validate:
             return web.json_response({"ok": False, "error": "empty_token"}, status=400)
         if YIDUN_TOKEN_PREFIX and not validate.startswith(YIDUN_TOKEN_PREFIX):
-            _LOGGER.warning(
-                "Captcha token has unexpected prefix: %s...", validate[:12]
-            )
+            _LOGGER.warning("Captcha token has unexpected prefix: %s...", validate[:12])
 
         hass: HomeAssistant = request.app["hass"]
         domain_data: dict[str, Any] = hass.data.setdefault(DOMAIN, {})

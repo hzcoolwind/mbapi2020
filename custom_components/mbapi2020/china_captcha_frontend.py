@@ -43,9 +43,7 @@ async def async_setup_captcha_frontend(hass: HomeAssistant) -> None:
 
     www_dir = Path(__file__).parent / "www"
     try:
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig(STATIC_URL, str(www_dir), True)]
-        )
+        await hass.http.async_register_static_paths([StaticPathConfig(STATIC_URL, str(www_dir), True)])
         frontend.add_extra_js_url(hass, OPENER_JS)
         _LOGGER.debug("captcha opener script registered at %s", OPENER_JS)
     except Exception as err:  # noqa: BLE001 - never break the config flow
