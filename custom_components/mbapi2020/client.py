@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 from datetime import datetime
 import json
@@ -13,7 +14,7 @@ import traceback
 from typing import Any
 import uuid
 
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from google.protobuf.json_format import MessageToJson
 
 from custom_components.mbapi2020.app_version import AppVersionManager
@@ -64,6 +65,7 @@ from .const import (
     DEFAULT_SOCKET_MIN_RETRY,
     SIGPOS_HORN_TYPES,
 )
+from .errors import MbapiError, MBAuthError
 from .helper import LogHelper as loghelper
 from .oauth import Oauth
 from .vsu_helper import normalize_vsu_car
@@ -91,6 +93,8 @@ _TEMPERATURE_ZONES = {
 # On the other head units the app starts a car without a precondNow state by
 # setting a departure time this far ahead.
 PRECOND_DEPARTURE_LEAD_MINUTES = 15
+
+KILOMETERS_TO_MILES = 0.621371
 
 # Fallback delay: create the entities even if not every car reported a full data set
 DATALOAD_COMPLETE_FALLBACK_DELAY = 30
@@ -162,6 +166,45 @@ SIGPOS_TYPE_DEFAULTS: dict[int, tuple[int, int, int]] = {
 }
 
 
+# The car pushes a command_capabilities_update when the commands it accepts
+# change. Its proto names differ from the REST names the code expects
+# (BATTERY_CHARGE_PROGRAM vs BATTERY_CHARGE_PROGRAM_CONFIGURE), so the update is
+# only a trigger to fetch the REST list again. Pushes tend to come in bursts
+# (a full update followed by partial ones), which the delay folds into one call.
+CAPABILITIES_REFRESH_DELAY = 5
+
+
+def command_capability_features(capabilities: dict[str, Any] | None) -> dict[str, bool]:
+    """Derive the feature flags of the command capabilities list.
+
+    Every command becomes a flag named after it, true while the car accepts it.
+    Some commands add flags of their own: the seat capability of
+    ZEV_PRECONDITION_CONFIGURE_SEATS, SIGPOS_START_HORN when an acoustic
+    signaling mode is allowed, and CHARGE_PROGRAM_CONFIGURE only with MAX_SOC.
+    """
+    features: dict[str, bool] = {}
+    for command in (capabilities or {}).get("commands") or []:
+        name = command.get("commandName")
+        available = bool(command.get("isAvailable"))
+        features[name] = available
+        parameters = command.get("parameters") or []
+        if name == "ZEV_PRECONDITION_CONFIGURE_SEATS":
+            information = command.get("capabilityInformation")
+            if information:
+                features[information[0]] = available
+        if name == "SIGPOS_START":
+            allowed_sigpos_types: set[str] = set()
+            for parameter in parameters:
+                if parameter.get("parameterName", "") == "SIGPOS_TYPE":
+                    allowed_sigpos_types = set(parameter.get("allowedEnums") or [])
+            features["SIGPOS_START_HORN"] = available and bool(allowed_sigpos_types.intersection(SIGPOS_HORN_TYPES))
+        if name == "CHARGE_PROGRAM_CONFIGURE":
+            features["CHARGE_PROGRAM_CONFIGURE"] = any(
+                parameter.get("parameterName", "") == "MAX_SOC" for parameter in parameters
+            )
+    return features
+
+
 class Client:
     """define the client."""
 
@@ -222,6 +265,8 @@ class Client:
         )
 
         self.cars: dict[str, Car] = {}
+        # VINs with a capabilities refresh scheduled but not yet run
+        self._capabilities_refresh_pending: set[str] = set()
 
     @property
     def pin(self) -> str:
@@ -359,6 +404,34 @@ class Client:
             LOGGER.debug("vehicle_status_updates Sequence: %s", sequence_number)
             ack_command = client_pb2.ClientMessage()
             ack_command.acknowledge_vehicle_status_updates.sequence_number = sequence_number
+            return ack_command
+
+        if msg_type == "command_capabilities_update":
+            self._write_debug_output(data, "ccu")
+            update = data.command_capabilities_update
+            LOGGER.debug(
+                "command_capabilities_update for %s, full update: %s, Sequence: %s",
+                loghelper.Mask_VIN(update.fin_or_vin),
+                update.full_update,
+                update.sequence_number,
+            )
+            self._schedule_capabilities_refresh(update.fin_or_vin)
+            ack_command = client_pb2.ClientMessage()
+            ack_command.acknowledge_command_capabilities_update.sequence_number = update.sequence_number
+            return ack_command
+
+        if msg_type == "refresh_vehicle_status_update":
+            # The answer to a refresh_vehicle_status request. The component sends
+            # none, but the backend may still deliver one, and the app acks it.
+            self._write_debug_output(data, "rvs")
+            update = data.refresh_vehicle_status_update
+            LOGGER.debug(
+                "refresh_vehicle_status_update state: %s, Sequence: %s",
+                update.state,
+                update.sequence_number,
+            )
+            ack_command = client_pb2.ClientMessage()
+            ack_command.acknowledge_refresh_vehicle_status_updates.sequence_number = update.sequence_number
             return ack_command
 
         self._write_debug_output(data, "unk")
@@ -514,6 +587,7 @@ class Client:
             "chargePrograms": self._get_car_values_handle_charge_programs,
             "chargingBreakClockTimer": self._get_car_values_handle_charging_break_clock_timer,
             "chargingPowerRestriction": self._get_car_values_handle_charging_power_restriction,
+            "chargingPredictionMaxSocRange": self._get_car_values_handle_charging_prediction_range,
             "endofchargetime": self._get_car_values_handle_endofchargetime,
             "ignitionstate": self._get_car_values_handle_ignitionstate,
             "nextDepartureTime": self._get_car_values_handle_next_departure_time,
@@ -820,6 +894,62 @@ class Client:
             display_value=None,
             unit=None,
         )
+
+    def _get_car_values_handle_charging_prediction_range(self, car_detail, class_instance, option, update, vin: str):
+        """Return the range the car predicts once it has charged to its max SoC.
+
+        It sits next to predicted_end_time in chargingPredictionMaxSoc. The field
+        is an int64, so proto3 leaves a range of 0 out of the message: a present
+        prediction without the field means 0. A message without the prediction
+        says nothing about it and keeps the previous value.
+
+        Unlike the other distances it carries no unit and is always kilometers.
+        The other distances come in the unit the user picked in the Mercedes app,
+        so the range is converted to the unit of rangeelectric, the way the app
+        converts it for display.
+        """
+        prediction = car_detail.get("attributes", {}).get("chargingPredictionMaxSoc") or {}
+        prediction_soc = prediction.get("charging_prediction_soc")
+        if prediction_soc is None:
+            return None
+
+        raw_range = prediction_soc.get("predicted_electrical_energy_range", 0)
+        try:
+            # MessageToJson renders int64 as a string
+            range_value = int(raw_range)
+        except (TypeError, ValueError):
+            LOGGER.warning(
+                "get_car_values_handle_charging_prediction_range - unparseable range %s for car %s",
+                raw_range,
+                loghelper.Mask_VIN(vin),
+            )
+            return None
+
+        unit = self._car_distance_unit(car_detail, class_instance)
+        if unit == "MILES":
+            range_value = round(range_value * KILOMETERS_TO_MILES)
+
+        return CarAttribute(
+            value=range_value,
+            retrievalstatus=prediction.get("status", "VALID"),
+            timestamp=prediction.get("timestamp", 0),
+            display_value=str(range_value),
+            unit=unit,
+        )
+
+    @staticmethod
+    def _car_distance_unit(car_detail, class_instance) -> str:
+        """Return the distance unit the car reports rangeelectric in, KILOMETERS if unknown.
+
+        The unit follows the setting in the Mercedes app. The current message
+        wins; partial updates often lack rangeelectric, so the stored value is
+        the fallback.
+        """
+        unit = (car_detail.get("attributes", {}).get("rangeelectric") or {}).get("distance_unit")
+        if not unit:
+            stored = getattr(class_instance, "rangeelectric", None)
+            unit = getattr(stored, "unit", None)
+        return unit if unit in ("KILOMETERS", "MILES") else "KILOMETERS"
 
     def _get_car_values_handle_endofchargetime(self, car_detail, class_instance, option, update, vin: str):
         # Beginning with CLA 2025 charge end time is part of chargingPredictionMaxSoc
@@ -1934,19 +2064,7 @@ class Client:
         switched off - and nothing is then rejected on this ground.
         """
         current_car = self.cars.get(vin)
-        if not current_car:
-            return {}
-
-        for command in (current_car.capabilities or {}).get("commands") or []:
-            if command.get("commandName") != "WEEK_PROFILE_CONFIGURE_V2" or not command.get("isAvailable"):
-                continue
-            return {
-                parameter["parameterName"]: parameter
-                for parameter in command.get("parameters") or []
-                if parameter.get("parameterName")
-            }
-
-        return {}
+        return current_car.get_command_parameters("WEEK_PROFILE_CONFIGURE_V2") if current_car else {}
 
     @staticmethod
     def _week_profile_schedule_type(name: str | None, days, allowed: set[str]) -> int:
@@ -2810,15 +2928,8 @@ class Client:
         current_car = self.cars.get(vin)
         if not current_car:
             return set()
-
-        for command in (current_car.capabilities or {}).get("commands") or []:
-            if command.get("commandName") != "SIGPOS_START" or not command.get("isAvailable"):
-                continue
-            for parameter in command.get("parameters") or []:
-                if parameter.get("parameterName") == "SIGPOS_TYPE":
-                    return set(parameter.get("allowedEnums") or [])
-
-        return set()
+        sigpos_type = current_car.get_command_parameters("SIGPOS_START").get("SIGPOS_TYPE") or {}
+        return set(sigpos_type.get("allowedEnums") or [])
 
     def _preferred_horn_sigpos_type(self, vin: str) -> int | None:
         """Pick the acoustic signaling mode of the car, in the order the app prefers.
@@ -3243,11 +3354,21 @@ class Client:
                 loghelper.Mask_VIN(vin),
             )
 
+    def _resolve_window_pin(self, vin: str, pin: str, action: str) -> str | None:
+        """Return the PIN given to the service, else the one stored in the options."""
+        resolved = pin if (pin and pin.strip()) else self.pin
+        if not resolved:
+            LOGGER.warning(
+                "Can't %s the windows - car %s. PIN not given. Please set the PIN -> Integration, Options or use the optional parameter of the service.",
+                action,
+                loghelper.Mask_VIN(vin),
+            )
+            return None
+        return resolved
+
     async def windows_open(self, vin: str, pin: str = ""):
         """Send a window open command to the car."""
         LOGGER.info("Start windows_open for vin %s", loghelper.Mask_VIN(vin))
-
-        _pin: str = None
 
         if not self._is_car_feature_available(vin, "WINDOWS_OPEN"):
             LOGGER.warning(
@@ -3256,16 +3377,8 @@ class Client:
             )
             return
 
-        if pin and pin.strip():
-            _pin = pin
-        else:
-            _pin = self.pin
-
+        _pin = self._resolve_window_pin(vin, pin, "open")
         if not _pin:
-            LOGGER.warning(
-                "Can't open the windows - car %s. PIN not given. Please set the PIN -> Integration, Options or use the optional parameter of the service.",
-                loghelper.Mask_VIN(vin),
-            )
             return
 
         message = client_pb2.ClientMessage()
@@ -3298,6 +3411,29 @@ class Client:
         await self.execute_car_command(message)
         LOGGER.info("End windows_close for vin %s", loghelper.Mask_VIN(vin))
 
+    async def windows_ventilate(self, vin: str, pin: str = ""):
+        """Send a window ventilate command to the car."""
+        LOGGER.info("Start windows_ventilate for vin %s", loghelper.Mask_VIN(vin))
+
+        if not self._is_car_feature_available(vin, "WINDOWS_VENTILATE"):
+            LOGGER.warning(
+                "Can't ventilate the windows for car %s. Feature not marked as available for this car.",
+                loghelper.Mask_VIN(vin),
+            )
+            return
+
+        _pin = self._resolve_window_pin(vin, pin, "ventilate")
+        if not _pin:
+            return
+
+        message = client_pb2.ClientMessage()
+        message.commandRequest.vin = vin
+        message.commandRequest.request_id = str(uuid.uuid4())
+        message.commandRequest.windows_ventilate.pin = _pin
+
+        await self.execute_car_command(message)
+        LOGGER.info("End windows_ventilate for vin %s", loghelper.Mask_VIN(vin))
+
     async def windows_move(
         self, vin: str, front_left: int, front_right: int, rear_left: int, rear_right: int, pin: str = ""
     ):
@@ -3311,16 +3447,8 @@ class Client:
             rear_right,
         )
 
-        if pin and pin.strip():
-            _pin = pin
-        else:
-            _pin = self.pin
-
+        _pin = self._resolve_window_pin(vin, pin, "move")
         if not _pin:
-            LOGGER.warning(
-                "Can't move the windows - car %s. PIN not given. Please set the PIN -> Integration, Options or use the optional parameter of the service.",
-                loghelper.Mask_VIN(vin),
-            )
             return
 
         if not self._is_car_feature_available(vin, "variableOpenableWindow"):
@@ -3363,6 +3491,44 @@ class Client:
         """Execute a car command."""
         LOGGER.debug("execute_car_command - ws-connection: %s", self.websocket.connection_state)
         await self.websocket.call(message.SerializeToString(), car_command=True)
+
+    def _schedule_capabilities_refresh(self, vin: str) -> None:
+        """Fetch the command capabilities of a car again, once per burst of pushes."""
+        if vin not in self.cars or vin in self.excluded_cars or vin in self._capabilities_refresh_pending:
+            return
+        self._capabilities_refresh_pending.add(vin)
+        self.config_entry.async_create_background_task(
+            self._hass,
+            self._refresh_command_capabilities(vin),
+            f"mbapi2020 capabilities refresh {loghelper.Mask_VIN(vin)}",
+        )
+
+    async def _refresh_command_capabilities(self, vin: str, delay: float = CAPABILITIES_REFRESH_DELAY) -> None:
+        """Replace the command capabilities of a car with a fresh REST copy.
+
+        A failed or unusable answer keeps the capabilities the car had, so a
+        backend hiccup never turns the capability checks off.
+        """
+        try:
+            await asyncio.sleep(delay)
+            capabilities = await self.webapi.get_car_capabilities_commands(vin)
+        except (ClientError, MBAuthError, MbapiError) as err:
+            LOGGER.info("Refreshing the command capabilities of %s failed: %s", loghelper.Mask_VIN(vin), err)
+            return
+        finally:
+            self._capabilities_refresh_pending.discard(vin)
+
+        current_car = self.cars.get(vin)
+        if not current_car or not isinstance(capabilities, dict) or not isinstance(capabilities.get("commands"), list):
+            LOGGER.debug("No usable command capabilities for %s, keeping the current ones", loghelper.Mask_VIN(vin))
+            return
+
+        self._hass.async_add_executor_job(
+            self.write_debug_json_output, capabilities, f"ca-{loghelper.Mask_VIN(vin)}-", True
+        )
+        current_car.capabilities = capabilities
+        current_car.features.update(command_capability_features(capabilities))
+        LOGGER.debug("Command capabilities of %s refreshed", loghelper.Mask_VIN(vin))
 
     def _is_car_feature_available(self, vin: str, feature: str = "", feature_list=None) -> bool:
         if self.config_entry.options.get(CONF_FT_DISABLE_CAPABILITY_CHECK, False):

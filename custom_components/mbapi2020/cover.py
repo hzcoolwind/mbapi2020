@@ -17,12 +17,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.event import async_call_later
 
-from . import MercedesMeEntity, MercedesMeEntityDescription
-from .car import Car
-from .const import CONF_FT_DISABLE_CAPABILITY_CHECK, DOMAIN, LOGGER, STATE_CONFIRMATION_DURATION
-from .coordinator import MBAPI2020DataUpdateCoordinator
+from . import MercedesMeEntity, MercedesMeEntityDescription, async_setup_described_platform
+from .const import CONF_FT_DISABLE_CAPABILITY_CHECK, LOGGER
 from .helper import LogHelper as loghelper
 
 # Positions for the individual windows, based on the proto enum Windowstatus:
@@ -158,7 +155,6 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
     def __init__(self, description: MercedesMeCoverEntityDescription, vin: str, coordinator) -> None:
         """Initialize the cover."""
         self._expected_position: int | None = None
-        self._confirmation_handle = None
         self._skip_capability_check = coordinator.config_entry.options.get(CONF_FT_DISABLE_CAPABILITY_CHECK, False)
 
         super().__init__(description.key, description, vin, coordinator)
@@ -248,6 +244,7 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
 
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
+        self._assert_push_mode()
         self._raise_if_pin_required()
 
         if self.entity_description.key == "windows" and (
@@ -261,6 +258,7 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
 
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close cover."""
+        self._assert_push_mode()
         if self.entity_description.key == "windows" and (
             self._skip_capability_check or self._car.features.get("WINDOWS_CLOSE") is True
         ):
@@ -272,6 +270,7 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         """Move the cover to a specific position."""
+        self._assert_push_mode()
         await self._async_set_position(kwargs[ATTR_POSITION])
 
     async def _async_set_position(self, position: int) -> None:
@@ -305,13 +304,7 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
     def _set_expected_position(self, position: int) -> None:
         """Set expected position until the car reports the new status."""
         self._expected_position = position
-
-        if self._confirmation_handle:
-            self._confirmation_handle()
-
-        self._confirmation_handle = async_call_later(
-            self.hass, STATE_CONFIRMATION_DURATION, self._reset_expected_position
-        )
+        self._schedule_confirmation(self._reset_expected_position)
         self.async_write_ha_state()
 
     async def _reset_expected_position(self, _):
@@ -325,9 +318,7 @@ class MercedesMeCover(MercedesMeEntity, CoverEntity):
         if self._expected_position is not None:
             actual_position = _status_to_position(self._window_status, overall=self._is_overall_cover)
             if actual_position == self._expected_position:
-                if self._confirmation_handle:
-                    self._confirmation_handle()
-                    self._confirmation_handle = None
+                self._cancel_confirmation()
                 self._expected_position = None
 
         self.async_write_ha_state()
@@ -337,32 +328,6 @@ async def async_setup_entry(
     hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     """Set up the cover platform for Mercedes Me."""
-
-    coordinator: MBAPI2020DataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
-    skip_capability_check: bool = config_entry.options.get(CONF_FT_DISABLE_CAPABILITY_CHECK, False)
-
-    if not coordinator.client.cars:
-        LOGGER.info("No Cars found.")
-        return
-
-    def check_capability(car: Car, description: MercedesMeCoverEntityDescription) -> bool:
-        """Check if the car supports the necessary capability for the cover description."""
-        if skip_capability_check or description.check_capability_fn(car):
-            return True
-
-        vin_masked = loghelper.Mask_VIN(car.finorvin)
-        LOGGER.debug(
-            "Skipping cover '%s' for VIN '%s' due to lack of required capability",
-            description.key,
-            vin_masked,
-        )
-        return False
-
-    entities: list[MercedesMeCover] = [
-        MercedesMeCover(description, car.finorvin, coordinator)
-        for car in coordinator.client.cars.values()
-        for description in WINDOW_COVER_DESCRIPTIONS
-        if check_capability(car, description)
-    ]
-
-    async_add_entities(entities)
+    await async_setup_described_platform(
+        hass, config_entry, async_add_entities, WINDOW_COVER_DESCRIPTIONS, MercedesMeCover, "cover"
+    )

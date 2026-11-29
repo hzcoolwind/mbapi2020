@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import time
@@ -13,15 +13,17 @@ import aiohttp
 import voluptuous as vol
 
 from custom_components.mbapi2020.car import Car, CarAttribute, RcpOptions
+from custom_components.mbapi2020.client import command_capability_features
 from custom_components.mbapi2020.const import (
     ATTR_MB_MANUFACTURER,
     CONF_ENABLE_CHINA_GCJ_02,
+    CONF_FT_DISABLE_CAPABILITY_CHECK,
     CONF_OVERWRITE_PRECONDNOW,
     DOMAIN,
     LOGGER,
     LOGIN_BASE_URI,
     MERCEDESME_COMPONENTS,
-    SIGPOS_HORN_TYPES,
+    STATE_CONFIRMATION_DURATION,
     UNITS,
     SensorConfigFields as scf,
 )
@@ -30,11 +32,18 @@ from custom_components.mbapi2020.errors import MBAuthTemporaryError, WebsocketEr
 from custom_components.mbapi2020.helper import LogHelper as loghelper
 from custom_components.mbapi2020.services import setup_services
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, ConfigEntryNotReady
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+    ServiceValidationError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity, EntityDescription
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
@@ -120,31 +129,7 @@ async def _setup_car(
             f"ca-{loghelper.Mask_VIN(vin)}-",
             True,
         )
-        if capabilities:
-            for feature in capabilities.get("commands"):
-                features[feature.get("commandName")] = bool(feature.get("isAvailable"))
-                if feature.get("commandName", "") == "ZEV_PRECONDITION_CONFIGURE_SEATS":
-                    capabilityInformation = feature.get("capabilityInformation", None)
-                    if capabilityInformation and len(capabilityInformation) > 0:
-                        features[feature.get("capabilityInformation")[0]] = bool(feature.get("isAvailable"))
-                if feature.get("commandName", "") == "SIGPOS_START":
-                    allowed_sigpos_types = set()
-                    parameters = feature.get("parameters", [])
-                    if parameters is not None:
-                        for parameter in parameters:
-                            if parameter.get("parameterName", "") == "SIGPOS_TYPE":
-                                allowed_sigpos_types = set(parameter.get("allowedEnums") or [])
-                    features["SIGPOS_START_HORN"] = bool(feature.get("isAvailable")) and bool(
-                        allowed_sigpos_types.intersection(SIGPOS_HORN_TYPES)
-                    )
-                if feature.get("commandName", "") == "CHARGE_PROGRAM_CONFIGURE":
-                    max_soc_found = False
-                    parameters = feature.get("parameters", [])
-                    if parameters is not None:
-                        for parameter in parameters:
-                            if parameter.get("parameterName", "") == "MAX_SOC":
-                                max_soc_found = True
-                    features["CHARGE_PROGRAM_CONFIGURE"] = max_soc_found
+        features.update(command_capability_features(capabilities))
     except aiohttp.ClientError:
         # For some cars a HTTP401 is raised when asking for capabilities, see github issue #83
         # We just ignore the capabilities
@@ -366,6 +351,7 @@ class MercedesMeEntity(CoordinatorEntity[MBAPI2020DataUpdateCoordinator], Entity
 
         self._flip_result = False
         self._state = None
+        self._confirmation_handle: CALLBACK_TYPE | None = None
 
         # Temporary workaround: If PR get's approved, all entity types should be migrated to the new config classes
         if isinstance(config, EntityDescription):
@@ -532,6 +518,17 @@ class MercedesMeEntity(CoordinatorEntity[MBAPI2020DataUpdateCoordinator], Entity
 
         return value
 
+    def _cancel_confirmation(self) -> None:
+        """Cancel the pending reset of an optimistic state, if any."""
+        if self._confirmation_handle:
+            self._confirmation_handle()
+            self._confirmation_handle = None
+
+    def _schedule_confirmation(self, reset_callback: Callable[[Any], Coroutine[Any, Any, None]]) -> None:
+        """Reset an optimistic state after STATE_CONFIRMATION_DURATION unless the car confirms it first."""
+        self._cancel_confirmation()
+        self._confirmation_handle = async_call_later(self.hass, STATE_CONFIRMATION_DURATION, reset_callback)
+
     def _get_car_attribute(self, feature, object_name):
         """Get the CarAttribute object for this sensor."""
         if object_name:
@@ -544,6 +541,17 @@ class MercedesMeEntity(CoordinatorEntity[MBAPI2020DataUpdateCoordinator], Entity
             return getattr(self._car, self._attrib_name, None)
 
         return None
+
+    def _assert_push_mode(self) -> None:
+        """Refuse a command while the car is served over REST instead of the socket.
+
+        Commands go out over the websocket, which delivers nothing in pull mode.
+        The services refuse them the same way in resolve_config_entry_id().
+        """
+        if self._car.data_collection_mode.value == "pull":
+            raise ServiceValidationError(
+                "The connection to the MB-server is in pull mode currently. Actions can't be executed in this mode."
+            )
 
     def pushdata_update_callback(self):
         """Schedule a state update."""
@@ -570,3 +578,50 @@ class MercedesMeEntity(CoordinatorEntity[MBAPI2020DataUpdateCoordinator], Entity
         """Entity being removed from hass."""
         await super().async_will_remove_from_hass()
         self._car.remove_update_callback(self.pushdata_update_callback)
+
+
+async def async_setup_described_platform(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+    descriptions: Sequence[MercedesMeEntityDescription],
+    entity_cls: type[MercedesMeEntity],
+    platform_name: str,
+) -> None:
+    """Add one entity per car and description the car has the capability for.
+
+    The capability check is skipped when it is switched off in the options. An
+    entity that fails to build is logged and left out, so one bad description
+    does not abort the platform setup for the whole car.
+    """
+    coordinator: MBAPI2020DataUpdateCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+    skip_capability_check: bool = config_entry.options.get(CONF_FT_DISABLE_CAPABILITY_CHECK, False)
+    entities: list[MercedesMeEntity] = []
+
+    for car in coordinator.client.cars.values():
+        vin_masked = loghelper.Mask_VIN(car.finorvin)
+        for description in descriptions:
+            if not skip_capability_check and not description.check_capability_fn(car):
+                LOGGER.debug(
+                    "Skipping %s '%s' for VIN '%s' due to lack of required capability",
+                    platform_name,
+                    description.key,
+                    vin_masked,
+                )
+                continue
+            try:
+                entity = entity_cls(description, car.finorvin, coordinator)
+            except Exception:  # noqa: BLE001 - skips this one entity; letting it escape would abort
+                # platform setup for the whole car
+                LOGGER.error(
+                    "Error creating %s entity for VIN: '%s', feature: '%s'. Exception:",
+                    platform_name,
+                    vin_masked,
+                    description.key,
+                    exc_info=True,
+                )
+                continue
+            LOGGER.debug("Created %s entity for VIN: '%s', feature: '%s'", platform_name, vin_masked, description.key)
+            entities.append(entity)
+
+    async_add_entities(entities)
